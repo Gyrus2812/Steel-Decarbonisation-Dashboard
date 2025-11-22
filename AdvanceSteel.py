@@ -1,6 +1,7 @@
 # steel_full_dashboard.py
 # --------------------------------------------------------------------
-# Steel & Power Decarbonisation Dashboard (FULL)
+# Steel & Power Decarbonization Dashboard (FULL)
+# - FIX: Empty widget (container) removed from PF Correction and Load Shift tabs.
 # --------------------------------------------------------------------
 
 import streamlit as st
@@ -26,6 +27,22 @@ except Exception:
     StandardScaler = None
     SVR_AVAILABLE = False
 
+
+# ===== VIF (statsmodels) =====
+try:
+    from statsmodels.stats.outliers_influence import variance_inflation_factor
+    import statsmodels.api as sm
+    # --- NEW: Import for Holt-Winters ---
+    from statsmodels.tsa.api import ExponentialSmoothing
+    HOLT_WINTERS_AVAILABLE = True
+except Exception:
+    variance_inflation_factor = None
+    sm = None
+    # --- NEW: Set variables to None/False on failure ---
+    ExponentialSmoothing = None
+    HOLT_WINTERS_AVAILABLE = False
+
+
 # ===== VIF (statsmodels) =====
 try:
     from statsmodels.stats.outliers_influence import variance_inflation_factor
@@ -47,7 +64,7 @@ def prepare_data(df: pd.DataFrame):
                 df = df.rename(columns={alt:'date'})
                 break
 
-    df['timestamp'] = pd.to_datetime(df['date'], errors='coerce', infer_datetime_format=True)
+    df['timestamp'] = pd.to_datetime(df['date'], errors='coerce', format='%d/%m/%Y %H:%M')   #infer_datetime_format=True
     df = df.dropna(subset=['timestamp']).sort_values('timestamp').reset_index(drop=True)
 
     # sampling interval (hours)
@@ -114,7 +131,24 @@ def prepare_data(df: pd.DataFrame):
 
     return df, float(interval_h)
 
+#def kpis(df: pd.DataFrame, interval_h: float):
+   # return {
+       # "rows": len(df),
+       # "interval_hours": interval_h,
+       # "period_start": df['timestamp'].min(),
+       # "period_end": df['timestamp'].max(),
+       # "total_kWh": df['Usage_kWh'].sum(),
+       # "total_CO2_t": df['CO2(tCO2)'].sum(),
+       # "avg_pf": df['pf_used'].replace(0, np.nan).mean(),
+       # "avg_intensity": df['carbon_intensity'].mean()
+    #}
+
 def kpis(df: pd.DataFrame, interval_h: float):
+    pf_clean = df['pf_used'].replace(0, np.nan).dropna()
+    pf_mean = float(pf_clean.mean()) if len(pf_clean) > 0 else np.nan
+    pf_median = float(pf_clean.median()) if len(pf_clean) > 0 else np.nan
+    pf_mode = float(pf_clean.mode()[0]) if len(pf_clean.mode()) > 0 else np.nan
+
     return {
         "rows": len(df),
         "interval_hours": interval_h,
@@ -122,7 +156,9 @@ def kpis(df: pd.DataFrame, interval_h: float):
         "period_end": df['timestamp'].max(),
         "total_kWh": df['Usage_kWh'].sum(),
         "total_CO2_t": df['CO2(tCO2)'].sum(),
-        "avg_pf": df['pf_used'].replace(0, np.nan).mean(),
+        "avg_pf_mean": pf_mean,
+        "avg_pf_median": pf_median,
+        "avg_pf_mode": pf_mode,
         "avg_intensity": df['carbon_intensity'].mean()
     }
 
@@ -154,10 +190,36 @@ def ws_loadtype_summary(df: pd.DataFrame):
     g['kvarh_per_kWh_plantwide'] = df['kVArh_total'].sum()/max(df['Usage_kWh'].sum(), 1e-9)
     return g
 
-def correlation_matrix(df: pd.DataFrame):
-    cols = ['Usage_kWh','CO2(tCO2)','kVArh_total','pf_used','kVA','carbon_intensity','hour','month','weekday_idx']
-    sub = df[cols].copy()
-    return sub.corr(numeric_only=True)
+#def correlation_matrix(df: pd.DataFrame):
+    #cols = ['Usage_kWh','CO2(tCO2)','kVArh_total','pf_used','kVA','carbon_intensity','hour','month','weekday_idx']
+    #sub = df[cols].copy()
+    #return sub.corr(numeric_only=True)
+
+
+def correlation_matrix_kendall(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute Kendall Tau correlation for the same set of variables used previously.
+    Coerces columns to numeric and computes pairwise Kendall correlations.
+    """
+    requested = ['Usage_kWh','CO2(tCO2)','kVArh_total','pf_used','kVA',
+                 'carbon_intensity','hour','month','weekday_idx']
+    cols = [c for c in requested if c in df.columns]
+    if not cols:
+        return pd.DataFrame()
+
+    sub = df[cols].copy().replace([np.inf, -np.inf], np.nan)
+    sub = sub.apply(pd.to_numeric, errors='coerce')
+    # pandas will compute pairwise Kendall Tau correlations
+    return sub.corr(method='kendall')
+
+
+def correlation_matrix(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Backwards-compatible alias. The app calls `correlation_matrix(...)`
+    so route it to the Kendall implementation to avoid NameError.
+    """
+    return correlation_matrix_kendall(df)
+
 
 def worst_intervals(df: pd.DataFrame, q=0.99, n=200):
     thr = np.nanquantile(df['carbon_intensity'], q)
@@ -376,6 +438,27 @@ def add_lags_rolls(df, target_col, max_lag=28, roll_windows=(3, 7, 14, 21, 28)):
 
     return d.dropna().reset_index(drop=True)
 
+# --- NEW: Holt-Winters Training Function (Triple Exponential Smoothing) ---
+def _fit_hw(train_series, seasonal_periods=7):
+    if not HOLT_WINTERS_AVAILABLE:
+        raise RuntimeError("Holt-Winters requires statsmodels. Run: pip install statsmodels")
+
+    # Holt-Winters (Triple Exponential Smoothing)
+    # Seasonal period is 7 days (weekly cycle)
+    # Additive trend/seasonality is often robust for volatile data.
+    model = ExponentialSmoothing(
+        train_series,
+        seasonal_periods=seasonal_periods,
+        trend='add',           # Additive Trend
+        seasonal='add',        # Use Multiplicative Seasonality (mul) when appropriate
+        use_boxcox=True,
+        damped_trend=True,
+        initialization_method='estimated'
+    )
+    # Fit the model
+    fitted_model = model.fit(optimized=True)
+    return fitted_model
+
 # --- WAPE FIX 2: CatBoost Training Function ---
 def _fit_cat(train_df, target_col):
     if CatBoostRegressor is None:
@@ -383,7 +466,7 @@ def _fit_cat(train_df, target_col):
         
     features = [c for c in train_df.columns if c not in ['ds', target_col]]
     X, y = train_df[features], train_df[target_col]
-    
+
     model = CatBoostRegressor(
         iterations=2000,
         learning_rate=0.03,
@@ -421,20 +504,45 @@ def _fit_svr(train_df, target_col):
     return model, features, (X_scaler, Y_scaler)
 
 
+
 def walkforward_eval(hist_df, target_col, horizon, model_choice):
     """Evaluate on the last `horizon` days with forward-only predictions."""
     hist = hist_df[['ds', target_col]].dropna().copy()
-    if len(hist) <= horizon + 30: 
+    if len(hist) <= horizon + 30:
         return None, None
     cutoff = len(hist) - horizon
-    train_df, test_df = hist.iloc[:cutoff], hist.iloc[cutoff:]
+    train_df, test_df = hist.iloc[:cutoff], hist.iloc[cutoff:].copy()
 
+    # --- MODEL-SPECIFIC PREP ---
+    IS_TS_MODEL = (model_choice == 'Holt-Winters (TES)')  # NEW FLAG
+
+    if IS_TS_MODEL:
+        # For TS models, use only the raw series, no feature engineering
+        train_series = train_df[target_col]
+        test_series = test_df[target_col]
+        # Fit Model
+        model = _fit_hw(train_series)
+
+        # Predict the entire evaluation period at once (simpler forecast)
+        yhat_eval = model.forecast(horizon).values
+        eval_df = test_df.copy()
+        eval_df['yhat'] = yhat_eval
+
+        # Refit on FULL history for future forecast
+        model_full = _fit_hw(hist[target_col])
+        future_df = pd.DataFrame({'ds': [hist['ds'].iloc[-1] + timedelta(days=i) for i in range(1, horizon + 1)]})
+        future_df['yhat'] = model_full.forecast(horizon).values
+
+        return eval_df, future_df
+
+    # --- ML MODEL PREP (CatBoost/SVR) ---
     feat_train = add_lags_rolls(train_df, target_col)
     if len(feat_train) == 0:
         return None, None
 
-    # Fit Model
+    # Fit ML Model (Original logic)
     if model_choice == 'CatBoost':
+        # NOTE: Assumes you manually applied the CatBoost categorical feature fix or reverted it
         model, features, _ = _fit_cat(feat_train, target_col)
         X_scaler, Y_scaler = None, None
     elif model_choice == 'SVR':
@@ -443,24 +551,25 @@ def walkforward_eval(hist_df, target_col, horizon, model_choice):
     else:
         return None, None
 
-    # Setup for step-ahead prediction
+    # Setup for step-ahead prediction (ML logic remains the same for CatBoost/SVR)
     preds_eval = []
     cur_feat = feat_train.copy()
     last_date = cur_feat['ds'].max()
-    LAG_RANGE = range(1, 29) 
+    LAG_RANGE = range(1, 29)
     ROLL_WINDOWS = (3, 7, 14, 21, 28)
 
-    for step in range(1, horizon+1):
+    # ( ... The rest of the original Walk-forward loop for ML models ... )
+    for step in range(1, horizon + 1):
         day = pd.to_datetime(last_date) + timedelta(days=step)
-        
+
         # Build the features for the new day
-        row = {'ds': day, 
-               'weekday': day.weekday(), 
-               'month': day.month, 
-               'is_weekend': 1 if day.weekday()>=5 else 0,
+        row = {'ds': day,
+               'weekday': day.weekday(),
+               'month': day.month,
+               'is_weekend': 1 if day.weekday() >= 5 else 0,
                f'{target_col}_same_wd_last_week': cur_feat[target_col].iloc[-7]
-              }
-        
+               }
+
         dayofyear = day.dayofyear
         freq = 365.25
         for k in range(1, 3):
@@ -470,24 +579,24 @@ def walkforward_eval(hist_df, target_col, horizon, model_choice):
             row[f'{target_col}_lag{L}'] = cur_feat[target_col].iloc[-L]
         for w in ROLL_WINDOWS:
             row[f'{target_col}_rmean{w}'] = cur_feat[target_col].iloc[-w:].mean()
-            row[f'{target_col}_rstd{w}']  = cur_feat[target_col].iloc[-w:].std()
-            row[f'{target_col}_rmed{w}']  = cur_feat[target_col].iloc[-w:].median()
-        
+            row[f'{target_col}_rstd{w}'] = cur_feat[target_col].iloc[-w:].std()
+            row[f'{target_col}_rmed{w}'] = cur_feat[target_col].iloc[-w:].median()
+
         Xnew = pd.DataFrame([row])[features]
-        
+
         # --- Model-specific Prediction Logic ---
         if model_choice == 'SVR':
             Xnew_scaled = X_scaler.transform(Xnew)
             yhat_scaled = model.predict(Xnew_scaled)[0]
             # Inverse transform the prediction
             yhat = float(Y_scaler.inverse_transform(np.array(yhat_scaled).reshape(-1, 1))[0][0])
-        else: # CatBoost
+        else:  # CatBoost
             yhat = float(model.predict(Xnew)[0])
-        
-        row[target_col]=yhat
-        cur_feat = pd.concat([cur_feat,pd.DataFrame([row])],ignore_index=True)
-        preds_eval.append({'ds':day,'yhat':yhat})
-    
+
+        row[target_col] = yhat
+        cur_feat = pd.concat([cur_feat, pd.DataFrame([row])], ignore_index=True)
+        preds_eval.append({'ds': day, 'yhat': yhat})
+
     eval_pred_df = pd.DataFrame(preds_eval)
     eval_df = test_df.merge(eval_pred_df, on='ds', how='left')
 
@@ -500,49 +609,172 @@ def walkforward_eval(hist_df, target_col, horizon, model_choice):
     if model_choice == 'CatBoost':
         model_full, features_full, _ = _fit_cat(feat_full, target_col)
         X_scaler_full, Y_scaler_full = None, None
-    else: # SVR
+    else:  # SVR
         model_full, features_full, scalers_full = _fit_svr(feat_full, target_col)
         X_scaler_full, Y_scaler_full = scalers_full
-
 
     preds_future = []
     cur_feat2 = feat_full.copy()
     last_date2 = cur_feat2['ds'].max()
-    
-    for step in range(1, horizon+1):
+
+    for step in range(1, horizon + 1):
         day = pd.to_datetime(last_date2) + timedelta(days=step)
-        row = {'ds': day, 'weekday': day.weekday(), 'month': day.month, 'is_weekend': 1 if day.weekday()>=5 else 0}
-        
+        row = {'ds': day, 'weekday': day.weekday(), 'month': day.month, 'is_weekend': 1 if day.weekday() >= 5 else 0}
+
         dayofyear = day.dayofyear
         freq = 365.25
         for k in range(1, 3):
             row[f'sin_y_{k}'] = np.sin(2 * np.pi * k * dayofyear / freq)
             row[f'cos_y_{k}'] = np.cos(2 * np.pi * k * dayofyear / freq)
-        
+
         for L in LAG_RANGE:
             row[f'{target_col}_lag{L}'] = cur_feat2[target_col].iloc[-L]
         for w in ROLL_WINDOWS:
             row[f'{target_col}_rmean{w}'] = cur_feat2[target_col].iloc[-w:].mean()
-            row[f'{target_col}_rstd{w}']  = cur_feat2[target_col].iloc[-w:].std()
-            row[f'{target_col}_rmed{w}']  = cur_feat2[target_col].iloc[-w:].median()
+            row[f'{target_col}_rstd{w}'] = cur_feat2[target_col].iloc[-w:].std()
+            row[f'{target_col}_rmed{w}'] = cur_feat2[target_col].iloc[-w:].median()
         row[f'{target_col}_same_wd_last_week'] = cur_feat2[target_col].iloc[-7]
-        
+
         Xnew = pd.DataFrame([row])[features_full]
-        
+
         # --- Model-specific Prediction Logic ---
         if model_choice == 'SVR':
             Xnew_scaled = X_scaler_full.transform(Xnew)
             yhat_scaled = model_full.predict(Xnew_scaled)[0]
             yhat = float(Y_scaler_full.inverse_transform(np.array(yhat_scaled).reshape(-1, 1))[0][0])
-        else: # CatBoost
+        else:  # CatBoost
             yhat = float(model_full.predict(Xnew)[0])
-            
-        row[target_col]=yhat
-        cur_feat2 = pd.concat([cur_feat2,pd.DataFrame([row])],ignore_index=True)
-        preds_future.append({'ds':day,'yhat':yhat})
+
+        row[target_col] = yhat
+        cur_feat2 = pd.concat([cur_feat2, pd.DataFrame([row])], ignore_index=True)
+        preds_future.append({'ds': day, 'yhat': yhat})
 
     future_df = pd.DataFrame(preds_future)
     return eval_df, future_df
+
+# def walkforward_eval(hist_df, target_col, horizon, model_choice):
+#     """Evaluate on the last `horizon` days with forward-only predictions."""
+#     hist = hist_df[['ds', target_col]].dropna().copy()
+#     if len(hist) <= horizon + 30:
+#         return None, None
+#     cutoff = len(hist) - horizon
+#     train_df, test_df = hist.iloc[:cutoff], hist.iloc[cutoff:]
+#
+#     feat_train = add_lags_rolls(train_df, target_col)
+#     if len(feat_train) == 0:
+#         return None, None
+#
+#     # Fit Model
+#     if model_choice == 'CatBoost':
+#         model, features, _ = _fit_cat(feat_train, target_col)
+#         X_scaler, Y_scaler = None, None
+#     elif model_choice == 'SVR':
+#         model, features, scalers = _fit_svr(feat_train, target_col)
+#         X_scaler, Y_scaler = scalers
+#     else:
+#         return None, None
+#
+#     # Setup for step-ahead prediction
+#     preds_eval = []
+#     cur_feat = feat_train.copy()
+#     last_date = cur_feat['ds'].max()
+#     LAG_RANGE = range(1, 29)
+#     ROLL_WINDOWS = (3, 7, 14, 21, 28)
+#
+#     for step in range(1, horizon+1):
+#         day = pd.to_datetime(last_date) + timedelta(days=step)
+#
+#         # Build the features for the new day
+#         row = {'ds': day,
+#                'weekday': day.weekday(),
+#                'month': day.month,
+#                'is_weekend': 1 if day.weekday()>=5 else 0,
+#                f'{target_col}_same_wd_last_week': cur_feat[target_col].iloc[-7]
+#               }
+#
+#         dayofyear = day.dayofyear
+#         freq = 365.25
+#         for k in range(1, 3):
+#             row[f'sin_y_{k}'] = np.sin(2 * np.pi * k * dayofyear / freq)
+#             row[f'cos_y_{k}'] = np.cos(2 * np.pi * k * dayofyear / freq)
+#         for L in LAG_RANGE:
+#             row[f'{target_col}_lag{L}'] = cur_feat[target_col].iloc[-L]
+#         for w in ROLL_WINDOWS:
+#             row[f'{target_col}_rmean{w}'] = cur_feat[target_col].iloc[-w:].mean()
+#             row[f'{target_col}_rstd{w}']  = cur_feat[target_col].iloc[-w:].std()
+#             row[f'{target_col}_rmed{w}']  = cur_feat[target_col].iloc[-w:].median()
+#
+#         Xnew = pd.DataFrame([row])[features]
+#
+#         # --- Model-specific Prediction Logic ---
+#         if model_choice == 'SVR':
+#             Xnew_scaled = X_scaler.transform(Xnew)
+#             yhat_scaled = model.predict(Xnew_scaled)[0]
+#             # Inverse transform the prediction
+#             yhat = float(Y_scaler.inverse_transform(np.array(yhat_scaled).reshape(-1, 1))[0][0])
+#         else: # CatBoost
+#             yhat = float(model.predict(Xnew)[0])
+#
+#         row[target_col]=yhat
+#         cur_feat = pd.concat([cur_feat,pd.DataFrame([row])],ignore_index=True)
+#         preds_eval.append({'ds':day,'yhat':yhat})
+#
+#     eval_pred_df = pd.DataFrame(preds_eval)
+#     eval_df = test_df.merge(eval_pred_df, on='ds', how='left')
+#
+#     # Future Forecast (using the same model/features/scaler as the evaluation run)
+#     feat_full = add_lags_rolls(hist, target_col)
+#     if len(feat_full) == 0:
+#         return eval_df, None
+#
+#     # Refit model on FULL history for future forecast
+#     if model_choice == 'CatBoost':
+#         model_full, features_full, _ = _fit_cat(feat_full, target_col)
+#         X_scaler_full, Y_scaler_full = None, None
+#     else: # SVR
+#         model_full, features_full, scalers_full = _fit_svr(feat_full, target_col)
+#         X_scaler_full, Y_scaler_full = scalers_full
+#
+#
+#     preds_future = []
+#     cur_feat2 = feat_full.copy()
+#     last_date2 = cur_feat2['ds'].max()
+#
+#     for step in range(1, horizon+1):
+#         day = pd.to_datetime(last_date2) + timedelta(days=step)
+#         row = {'ds': day, 'weekday': day.weekday(), 'month': day.month, 'is_weekend': 1 if day.weekday()>=5 else 0}
+#
+#         dayofyear = day.dayofyear
+#         freq = 365.25
+#         for k in range(1, 3):
+#             row[f'sin_y_{k}'] = np.sin(2 * np.pi * k * dayofyear / freq)
+#             row[f'cos_y_{k}'] = np.cos(2 * np.pi * k * dayofyear / freq)
+#
+#         for L in LAG_RANGE:
+#             row[f'{target_col}_lag{L}'] = cur_feat2[target_col].iloc[-L]
+#         for w in ROLL_WINDOWS:
+#             row[f'{target_col}_rmean{w}'] = cur_feat2[target_col].iloc[-w:].mean()
+#             row[f'{target_col}_rstd{w}']  = cur_feat2[target_col].iloc[-w:].std()
+#             row[f'{target_col}_rmed{w}']  = cur_feat2[target_col].iloc[-w:].median()
+#         row[f'{target_col}_same_wd_last_week'] = cur_feat2[target_col].iloc[-7]
+#
+#         Xnew = pd.DataFrame([row])[features_full]
+#
+#         # --- Model-specific Prediction Logic ---
+#         if model_choice == 'SVR':
+#             Xnew_scaled = X_scaler_full.transform(Xnew)
+#             yhat_scaled = model_full.predict(Xnew_scaled)[0]
+#             yhat = float(Y_scaler_full.inverse_transform(np.array(yhat_scaled).reshape(-1, 1))[0][0])
+#         else: # CatBoost
+#             yhat = float(model_full.predict(Xnew)[0])
+#
+#         row[target_col]=yhat
+#         cur_feat2 = pd.concat([cur_feat2,pd.DataFrame([row])],ignore_index=True)
+#         preds_future.append({'ds':day,'yhat':yhat})
+#
+#     future_df = pd.DataFrame(preds_future)
+#     return eval_df, future_df
+
 
 # ---------- Backtest (Hold-out) with Model Selection ----------
 def backtest_holdout(hist_df, target_col, back_days, model_choice):
@@ -550,21 +782,39 @@ def backtest_holdout(hist_df, target_col, back_days, model_choice):
     Robust hold-out backtest with model selection.
     """
     hist = hist_df[['ds', target_col]].dropna().copy()
-    if len(hist) <= back_days + 30: 
+    if len(hist) <= back_days + 30:
         return None
 
+    # --- MODEL-SPECIFIC PREP ---
+    IS_TS_MODEL = (model_choice == 'Holt-Winters (TES)')  # NEW FLAG
+
+    if IS_TS_MODEL:
+        # For TS models, use only the raw series, no feature engineering
+        cutoff = len(hist) - back_days
+        train_series = hist[target_col].iloc[:cutoff]
+        test_df = hist.iloc[cutoff:].copy()
+
+        # Fit Model and predict the entire backtest window
+        model = _fit_hw(train_series)
+        yhat = model.forecast(back_days).values
+
+        pred_df = pd.DataFrame({'ds': test_df['ds'].values, 'yhat': yhat})
+        truth = hist.merge(pred_df, on='ds', how='right')
+        return truth
+
+    # --- ML MODEL PREP (CatBoost/SVR) ---
     feat_all = add_lags_rolls(hist, target_col)
     if len(feat_all) == 0:
         return None
 
     cutoff_date = hist['ds'].iloc[-back_days]
     train = feat_all[feat_all['ds'] < cutoff_date].copy()
-    test  = feat_all[feat_all['ds'] >= cutoff_date].copy()
+    test = feat_all[feat_all['ds'] >= cutoff_date].copy()
 
     if len(train) < 25 or len(test) == 0:
         return None
 
-    # Fit Model
+    # Fit ML Model (Original logic)
     if model_choice == 'CatBoost':
         model, features, _ = _fit_cat(train, target_col)
         X_scaler, Y_scaler = None, None
@@ -582,12 +832,56 @@ def backtest_holdout(hist_df, target_col, back_days, model_choice):
         y_pred_scaled = model.predict(X_test_scaled)
         # Inverse transform the predictions
         yhat = Y_scaler.inverse_transform(y_pred_scaled.reshape(-1, 1)).flatten()
-    else: # CatBoost
+    else:  # CatBoost
         yhat = model.predict(X_test)
 
     pred_df = pd.DataFrame({'ds': test['ds'].values, 'yhat': yhat})
     truth = hist.merge(pred_df, on='ds', how='right')
     return truth
+
+# def backtest_holdout(hist_df, target_col, back_days, model_choice):
+#     """
+#     Robust hold-out backtest with model selection.
+#     """
+#     hist = hist_df[['ds', target_col]].dropna().copy()
+#     if len(hist) <= back_days + 30:
+#         return None
+#
+#     feat_all = add_lags_rolls(hist, target_col)
+#     if len(feat_all) == 0:
+#         return None
+#
+#     cutoff_date = hist['ds'].iloc[-back_days]
+#     train = feat_all[feat_all['ds'] < cutoff_date].copy()
+#     test  = feat_all[feat_all['ds'] >= cutoff_date].copy()
+#
+#     if len(train) < 25 or len(test) == 0:
+#         return None
+#
+#     # Fit Model
+#     if model_choice == 'CatBoost':
+#         model, features, _ = _fit_cat(train, target_col)
+#         X_scaler, Y_scaler = None, None
+#     elif model_choice == 'SVR':
+#         model, features, scalers = _fit_svr(train, target_col)
+#         X_scaler, Y_scaler = scalers
+#     else:
+#         return None
+#
+#     X_test = test[features]
+#
+#     # --- Model-specific Prediction Logic ---
+#     if model_choice == 'SVR':
+#         X_test_scaled = X_scaler.transform(X_test)
+#         y_pred_scaled = model.predict(X_test_scaled)
+#         # Inverse transform the predictions
+#         yhat = Y_scaler.inverse_transform(y_pred_scaled.reshape(-1, 1)).flatten()
+#     else: # CatBoost
+#         yhat = model.predict(X_test)
+#
+#     pred_df = pd.DataFrame({'ds': test['ds'].values, 'yhat': yhat})
+#     truth = hist.merge(pred_df, on='ds', how='right')
+#     return truth
 
 # ====================== EDA Visual helpers (unchanged) ======================
 def infer_column_types(df: pd.DataFrame):
@@ -659,17 +953,30 @@ if uploaded:
     # ------------------ KPIs ------------------
     st.subheader("Key Indicators")
     k = kpis(df, interval_h)
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    #c1, c2, c3, c4, c5, c6 = st.columns(6)
+    #c1.markdown('<div class="kpi"><h3>Rows</h3><p>{:,}</p></div>'.format(k['rows']), unsafe_allow_html=True)
+    #c2.markdown('<div class="kpi"><h3>Interval (h)</h3><p>{:.2f}</p></div>'.format(k['interval_hours']), unsafe_allow_html=True)
+    #c3.markdown('<div class="kpi"><h3>Total kWh</h3><p>{:,.0f}</p></div>'.format(k['total_kWh']), unsafe_allow_html=True)
+    #c4.markdown('<div class="kpi"><h3>Total CO₂ (t)</h3><p>{:.3f}</p></div>'.format(k['total_CO2_t']), unsafe_allow_html=True)
+   #c5.markdown('<div class="kpi"><h3>Avg PF (used)</h3><p>{:.3f}</p></div>'.format(k['avg_pf']), unsafe_allow_html=True)
+    #c5.markdown('<div class="kpi"><h3>Avg PF Mean</h3><p>{:.3f}</p></div>'.format(k['avg_pf_mean']), unsafe_allow_html=True)
+    #c6.markdown('<div class="kpi"><h3>Avg CI (tCO₂/kWh)</h3><p>{:.6f}</p></div>'.format(k['avg_intensity']), unsafe_allow_html=True)
+    #st.markdown('<p class="explain">**What this means:** kWh/CO₂ give your total scale; average PF shows electrical efficiency; carbon intensity (CI) is emissions per kWh (lower is better).</p>', unsafe_allow_html=True)
+
+    c1, c2, c3, c4, c5, c6, c7, c8 = st.columns(8)
     c1.markdown('<div class="kpi"><h3>Rows</h3><p>{:,}</p></div>'.format(k['rows']), unsafe_allow_html=True)
     c2.markdown('<div class="kpi"><h3>Interval (h)</h3><p>{:.2f}</p></div>'.format(k['interval_hours']), unsafe_allow_html=True)
     c3.markdown('<div class="kpi"><h3>Total kWh</h3><p>{:,.0f}</p></div>'.format(k['total_kWh']), unsafe_allow_html=True)
     c4.markdown('<div class="kpi"><h3>Total CO₂ (t)</h3><p>{:.3f}</p></div>'.format(k['total_CO2_t']), unsafe_allow_html=True)
-    c5.markdown('<div class="kpi"><h3>Avg PF (used)</h3><p>{:.3f}</p></div>'.format(k['avg_pf']), unsafe_allow_html=True)
-    c6.markdown('<div class="kpi"><h3>Avg CI (tCO₂/kWh)</h3><p>{:.6f}</p></div>'.format(k['avg_intensity']), unsafe_allow_html=True)
-    st.markdown('<p class="explain">**What this means:** kWh/CO₂ give your total scale; average PF shows electrical efficiency; carbon intensity (CI) is emissions per kWh (lower is better).</p>', unsafe_allow_html=True)
+    c5.markdown('<div class="kpi"><h3>PF Mean</h3><p>{:.3f}</p></div>'.format(k['avg_pf_mean']), unsafe_allow_html=True)
+    c6.markdown('<div class="kpi"><h3>PF Median</h3><p>{:.3f}</p></div>'.format(k['avg_pf_median']), unsafe_allow_html=True)
+    c7.markdown('<div class="kpi"><h3>PF Mode</h3><p>{:.3f}</p></div>'.format(k['avg_pf_mode']), unsafe_allow_html=True)
+    c8.markdown('<div class="kpi"><h3>Avg CI (tCO₂/kWh)</h3><p>{:.6f}</p></div>'.format(k['avg_intensity']), unsafe_allow_html=True)
 
-    pf_target_hint = min(0.99, max(0.95, (k['avg_pf'] if not np.isnan(k['avg_pf']) else 0.93) + 0.02))
-    st.markdown(f'<p class="insight">**Inference:** Average PF ≈ {k["avg_pf"]:.3f}. A practical target is **{pf_target_hint:.2f}–0.99** using capacitor banks.</p>', unsafe_allow_html=True)
+   #pf_target_hint = min(0.99, max(0.95, (k['avg_pf'] if not np.isnan(k['avg_pf']) else 0.93) + 0.02))
+    pf_target_hint = min(0.99, max(0.95, (k['avg_pf_mean'] if not np.isnan(k['avg_pf_mean']) else 0.93) + 0.02))
+   #st.markdown(f'<p class="insight">**Inference:** Average PF ≈ {k["avg_pf"]:.3f}. A practical target is **{pf_target_hint:.2f}–0.99** using capacitor banks.</p>', unsafe_allow_html=True)
+    st.markdown(f'<p class="insight">**Inference:** Average PF (mean) ≈ {k["avg_pf_mean"]:.3f}. A practical target is **{pf_target_hint:.2f}–0.99** using capacitor banks.</p>', unsafe_allow_html=True)
 
     # ------------------ Daily Trends ------------------
     st.subheader("Daily Trends (kWh, CO₂, CI) + interpretation")
@@ -785,7 +1092,8 @@ if uploaded:
     # ---- PF Correction (FIXED: Empty container removed)
     with tab_pf:
         # st.markdown('<div class="card">', unsafe_allow_html=True) <-- REMOVED EMPTY CONTAINER
-        suggested = float(min(0.99, max(0.80, (k['avg_pf'] if not np.isnan(k['avg_pf']) else 0.93) + 0.02)))
+        #suggested = float(min(0.99, max(0.80, (k['avg_pf'] if not np.isnan(k['avg_pf']) else 0.93) + 0.02)))
+        suggested = float(min(0.99, max(0.80, (k['avg_pf_mean'] if not np.isnan(k['avg_pf_mean']) else 0.93) + 0.02)))
         tgt_pf = st.slider("Target PF", 0.80, 0.99, suggested, 0.01)
         baseline_ll_pct = st.slider("Assumed baseline line-loss (%) of total energy", 0.0, 10.0, 2.0, 0.1)
         st.caption("Improving PF reduces reactive current and I²R losses. Baseline line-loss% is feeder/wiring loss share (typ. 1–5%).")
@@ -857,6 +1165,8 @@ if uploaded:
             model_options = []
             if CatBoostRegressor is not None: model_options.append('CatBoost')
             if SVR_AVAILABLE: model_options.append('SVR')
+            # --- NEW: Add Holt-Winters (TES) option ---
+            if HOLT_WINTERS_AVAILABLE: model_options.append('Holt-Winters (TES)')
             
             st.markdown("### Forecasts: two evaluation styles")
             st.markdown("- **Walk-forward (rolling origin)**: metrics change with **horizon** and simulate real forward use.\n- **Backtest (hold-out)**: metrics change with **backtest window**; quick average skill.")
